@@ -1,0 +1,121 @@
+name: Build Android Release APK (ARM)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Build web assets
+        run: npm run build
+
+      - name: Generate and configure ARM-only Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/build.gradle";
+            let g = fs.readFileSync(p, "utf8");
+            if (!g.includes("abiFilters")) {
+              g = g.replace(
+                /defaultConfig\s*\{/,
+                "defaultConfig {\n        ndk {\n            abiFilters \"arm64-v8a\", \"armeabi-v7a\"\n        }"
+              );
+              fs.writeFileSync(p, g);
+            }
+          '
+          npx cap sync android
+
+      - name: Build Release APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Align and sign Release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          mkdir -p dist-apk
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          UNSIGNED="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED="dist-apk/app-release-aligned.apk"
+          OUT_APK="dist-apk/WordCraft-arm-release.apk"
+
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
+            KS_PASS="$KEYSTORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+            KEY_PASS="$KEY_PASSWORD"
+          else
+            KS_PASS="wordcraft-release"
+            ALIAS="wordcraft"
+            KEY_PASS="wordcraft-release"
+            keytool -genkeypair -v -keystore release.keystore \
+              -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=WordCraft, O=ArtCraft, L=Studio, C=US"
+          fi
+
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED" "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v4-signing-enabled false \
+            --out "$OUT_APK" \
+            "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" verify "$OUT_APK"
+          rm -f "$ALIGNED" release.keystore
+
+      - name: Upload Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WordCraft-arm-release-apk
+          path: dist-apk/WordCraft-arm-release.apk
+          if-no-files-found: error
+
+      - name: Attach Release APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-apk/WordCraft-arm-release.apk
